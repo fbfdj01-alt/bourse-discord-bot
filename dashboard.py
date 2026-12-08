@@ -241,6 +241,6 @@ class Handler(BaseHTTPRequestHandler):
         self.redirect("/")
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PANEL_PORT", "5000"))
+    port = int(os.environ.get("PANEL_PORT") or os.environ.get("SERVER_PORT") or "25050")
     print(f"Dashboard running on http://127.0.0.1:{port}")
     HTTPServer(("0.0.0.0", port), Handler).serve_forever()
