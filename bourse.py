@@ -7,7 +7,7 @@ from discord import app_commands
 from discord.ext import commands
 
 DATA_FILE = "market_data.json"
-TOKEN = os.getenv("DISCORD_TOKEN", "MTU3OTQyMjcxNTc1MDc4MTA0NA.GOurP9.vR3f6fWFTQMGbv6Jt4k0jl3WkzB9nwxm4cW-6k")
+TOKEN = os.getenv("DISCORD_TOKEN")
 
 # توقيت سوريا (UTC+3) وفترة النوم (12 منتصف الليل إلى 6 صباحاً)
 SYRIA_TZ = timezone(timedelta(hours=3))
