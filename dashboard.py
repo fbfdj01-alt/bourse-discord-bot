@@ -90,14 +90,45 @@ def render_dashboard(data, msg=""):
     stocks = data.get("stocks", {})
     msg_html = f'<div class="msg">{msg}</div>' if msg else ""
 
-    rows = []
+    lots_map = data.setdefault("individual_lots", {})
     for uid, st in stocks.items():
-        if not isinstance(st, dict):
+        if isinstance(st, dict) and not st.get("withdrawn"):
+            cnt = int(st.get("shares_count", 0))
+            existing = [x for x in lots_map.get(str(uid), []) if str(x.get("owner_id")) == str(uid)]
+            if cnt > 0 and len(existing) == 0:
+                lots_map.setdefault(str(uid), [])
+                for i in range(cnt):
+                    lots_map[str(uid)].append({
+                        "id": f"{uid}_init_{i}",
+                        "owner_id": str(uid),
+                        "price": float(st.get("price", cfg["start_price"])),
+                        "withdrawn": False,
+                    })
+
+    rows = []
+    total_individual_count = 0
+    for holder_uid, user_lots in lots_map.items():
+        if not isinstance(user_lots, list):
             continue
-        p = int(float(st.get("price", cfg["start_price"])))
-        c = int(st.get("shares_count", 0))
-        m = int(st.get("msgs", 0))
-        stt = "مسحوب" if st.get("withdrawn") else "نشط"
+        for idx, lot in enumerate(user_lots, start=1):
+            total_individual_count += 1
+            owner_uid = str(lot.get("owner_id", holder_uid))
+            lot_id = str(lot.get("id", f"{holder_uid}_{idx}"))
+            p = int(float(lot.get("price", cfg["start_price"])))
+            st_owner = stocks.get(owner_uid, {})
+            m = int(st_owner.get("msgs", 0))
+            stt = "مسحوب" if lot.get("withdrawn") else "نشط"
+            holder_label = f"{holder_uid} (سهم #{idx})" if holder_uid == owner_uid else f"{holder_uid} (من {owner_uid} #{idx})"
+            rows.append(f"""<tr><td>{holder_label}</td><td>{stt}</td><td>{p:,}</td><td>1</td><td>{m}</td><td>
+            <form method="post" action="/update-lot" style="display:flex;gap:6px;flex-wrap:wrap">
+                <input type="hidden" name="holder_uid" value="{holder_uid}">
+                <input type="hidden" name="lot_id" value="{lot_id}">
+                <input class="sm" type="number" name="price" value="{p}">
+                <button class="btn warn" type="submit">تحديث</button>
+                <button class="btn out" type="submit" name="action" value="delete">حذف</button>
+            </form></td></tr>""")
+
+    if False:
         rows.append(f"""<tr>
           <td>{uid}</td><td>{p:,}</td><td>{c}</td><td>{m}</td><td>{stt}</td>
           <td><form method="post" action="/update-stock" style="display:flex;gap:6px;flex-wrap:wrap">
@@ -157,7 +188,7 @@ th{{color:#facc15}}.sm{{width:105px;padding:6px}}
 {chk("cmd_idle_penalty", "خصم عدم التفاعل", cmds.get("idle_penalty", True))}
 </div><div style="margin-top:14px"><button class="btn" type="submit">حفظ الإعدادات</button></div></div>
 </form>
-<div class="card"><h2>الأسهم المسجلة ({len(stocks)})</h2>
+<div class="card"><h2>الأسهم المسجلة ({total_individual_count})</h2>
 <table><thead><tr><th>ID المالك</th><th>السعر</th><th>العدد</th><th>الرسائل</th><th>الحالة</th><th>تعديل</th></tr></thead>
 <tbody>{rows_html}</tbody></table></div></div></body></html>"""
 
@@ -208,6 +239,29 @@ class Handler(BaseHTTPRequestHandler):
             return self.redirect("/login")
 
         data = load_market()
+        if self.path == "/update-lot":
+            data = load_market()
+            h_uid = str(form.get("holder_uid", ""))
+            l_id = str(form.get("lot_id", ""))
+            act = form.get("action", "save")
+            lots_list = data.get("individual_lots", {}).get(h_uid, [])
+            new_list = []
+            for lot in lots_list:
+                if str(lot.get("id")) == l_id:
+                    if act == "delete":
+                        o_uid = str(lot.get("owner_id", h_uid))
+                        if o_uid in data.get("stocks", {}):
+                            cur_c = int(data["stocks"][o_uid].get("shares_count", 0))
+                            data["stocks"][o_uid]["shares_count"] = max(0, cur_c - 1)
+                        continue
+                    else:
+                        lot["price"] = max(0.0, float(form.get("price", lot.get("price", 250000))))
+                new_list.append(lot)
+            if h_uid in data.get("individual_lots", {}):
+                data["individual_lots"][h_uid] = new_list
+            save_market(data)
+            return self.redirect("/?msg=تم+تحديث+السهم+بنجاح")
+
         if self.path == "/save-settings":
             cfg = data["config"]
             max_cap = max(1.0, float(form.get("max_cap") or 1000000000))

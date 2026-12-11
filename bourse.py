@@ -138,6 +138,32 @@ def get_all_stock_holders_view(data: dict) -> dict:
     return view
 
 
+
+def sync_individual_lots_from_legacy(data: dict) -> None:
+    lots = data.setdefault("individual_lots", {})
+    stocks = data.get("stocks", {})
+    now = time.time()
+    for uid, st in stocks.items():
+        if not isinstance(st, dict) or st.get("withdrawn"):
+            continue
+        cnt = max(0, int(st.get("shares_count", 0)))
+        uid_lots = [x for x in lots.get(str(uid), []) if str(x.get("owner_id")) == str(uid)]
+        if cnt > 0 and len(uid_lots) == 0:
+            lots.setdefault(str(uid), [])
+            p = min(MAX_SHARE_PRICE, round(float(st.get("price", START_SHARE_PRICE)), 2))
+            for idx in range(cnt):
+                lots[str(uid)].append({
+                    "id": f"{uid}_{int(now)}_{idx}",
+                    "owner_id": str(uid),
+                    "from_id": "admin",
+                    "price": p,
+                    "created_at": now,
+                    "last_active_ts": now,
+                    "last_idle_check_ts": now,
+                    "withdrawn": False,
+                    "mode": "individual",
+                })
+
 def record_individual_share_transfer(data: dict, from_uid: str, to_uid: str, owner_uid: str, qty: int, price: float) -> None:
     from_uid, to_uid, owner_uid = str(from_uid), str(to_uid), str(owner_uid)
     qty = max(0, int(qty))
@@ -156,6 +182,25 @@ def record_individual_share_transfer(data: dict, from_uid: str, to_uid: str, own
 
 
 def expand_individual_shares_for_view(data: dict) -> list:
+    sync_individual_lots_from_legacy(data)
+    lots = data.get("individual_lots", {})
+    items = []
+    for holder_id, user_lots in lots.items():
+        if not isinstance(user_lots, list):
+            continue
+        for idx, lot in enumerate(user_lots, start=1):
+            if lot.get("withdrawn"):
+                continue
+            items.append({
+                "lot_id": lot.get("id", f"{holder_id}_{idx}"),
+                "holder_id": str(holder_id),
+                "owner_id": str(lot.get("owner_id", holder_id)),
+                "price": min(MAX_SHARE_PRICE, round(float(lot.get("price", START_SHARE_PRICE)), 2)),
+                "index": idx,
+                "active": True,
+            })
+    if items:
+        return items
     items = []
     stocks = data.get("stocks", {})
     holdings = data.get("holdings", {})
@@ -443,6 +488,18 @@ async def apply_idle_penalty(data: dict, uid: str, guild: discord.Guild | None =
     loss = awake_periods * IDLE_SHARE_LOSS
     new_price = max(MIN_SHARE_PRICE, round(old_price - loss, 2))
     stock["price"] = new_price
+    for _h_lots in data.get("individual_lots", {}).values():
+        if isinstance(_h_lots, list):
+            for _lot in _h_lots:
+                if str(_lot.get("owner_id")) == str(uid) and not _lot.get("withdrawn"):
+                    _lot_base = max(float(_lot.get("last_idle_check_ts", now)), float(_lot.get("last_active_ts", now)), float(_lot.get("created_at", now)))
+                    if now - _lot_base >= IDLE_SECONDS:
+                        _lot_ticks = int((now - _lot_base) // IDLE_SECONDS)
+                        _lot_awake = count_awake_idle_periods(_lot_base, now)
+                        _lot["last_idle_check_ts"] = _lot_base + (_lot_ticks * IDLE_SECONDS)
+                        if _lot_awake > 0:
+                            _lp = float(_lot.get("price", START_SHARE_PRICE))
+                            _lot["price"] = max(MIN_SHARE_PRICE, round(_lp - (_lot_awake * IDLE_SHARE_LOSS), 2))
 
     if new_price < old_price:
         await send_daily_idle_dm(uid, data, old_price, new_price)
@@ -545,8 +602,11 @@ async def add_share_cmd(
 
     data = load_data()
     owner_uid = str(owner.id)
+    sync_individual_lots_from_legacy(data)
     ensure_user(data, owner_uid, create_stock=True)
-    await apply_idle_penalty(data, owner_uid, interaction.guild)
+    now_ts = time.time()
+    data["users"][owner_uid]["last_active_ts"] = now_ts
+    data["users"][owner_uid]["last_idle_check_ts"] = now_ts
 
     stock = data["stocks"][owner_uid]
     if stock.get("withdrawn"):
@@ -556,6 +616,21 @@ async def add_share_cmd(
     stock["added_by_admin"] = True
     stock["added_by_admin"] = True
     stock["shares_count"] = int(stock.get("shares_count", 0)) + int(amount)
+    target_holder = str(buyer.id) if buyer else owner_uid
+    data.setdefault("individual_lots", {}).setdefault(target_holder, [])
+    now_lot_ts = time.time()
+    for i in range(int(amount)):
+        data["individual_lots"][target_holder].append({
+            "id": f"{owner_uid}_{int(now_lot_ts*1000)}_{i}",
+            "owner_id": owner_uid,
+            "from_id": "admin",
+            "price": float(START_SHARE_PRICE),
+            "created_at": now_lot_ts,
+            "last_active_ts": now_lot_ts,
+            "last_idle_check_ts": now_lot_ts,
+            "withdrawn": False,
+            "mode": "individual",
+        })
 
     if buyer:
         buyer_uid = str(buyer.id)
@@ -1048,6 +1123,17 @@ async def on_message(message: discord.Message):
         _step = float(globals().get("PRICE_PER_MSG", 5000))
         _cur_p = float(_st.get("price", globals().get("START_SHARE_PRICE", 220000)))
         _st["price"] = min(1_000_000_000.0, round(_cur_p + _step, 2))
+        _now_m = __import__("time").time()
+        data.setdefault("users", {}).setdefault(_u_id, {})["last_active_ts"] = _now_m
+        data["users"][_u_id]["last_idle_check_ts"] = _now_m
+        for _h_lots in data.get("individual_lots", {}).values():
+            if isinstance(_h_lots, list):
+                for _lot in _h_lots:
+                    if str(_lot.get("owner_id")) == _u_id and not _lot.get("withdrawn"):
+                        _lp = float(_lot.get("price", START_SHARE_PRICE))
+                        _lot["price"] = min(1_000_000_000.0, round(_lp + _step, 2))
+                        _lot["last_active_ts"] = _now_m
+                        _lot["last_idle_check_ts"] = _now_m
 
     save_data(data)
     await bot.process_commands(message)
